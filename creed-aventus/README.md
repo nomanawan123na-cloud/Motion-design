@@ -23,3 +23,22 @@ node render.js                      # full video  -> out/aventus-smell-like-luxu
 node render.js --stills 3.8,7.5,9.6 # quick PNG stills at the given seconds -> out/stills/
 ```
 Needs Node, Playwright with Chromium, and ffmpeg. Change the timing in the `T` object at the top of `index.html`. Change the text in `drawText()`.
+
+---
+
+# Higgsfield AI version: 1080×1080
+
+**higgsfield/aventus-smell-like-luxury-1080x1080.mp4**: 11 s, 1:1, with sound. Made with Higgsfield AI: the image model Nano Banana 3 for the keyframe and Seedance 2.5 for the video.
+
+The background is black velvet with an art-deco gold frame and a marble plinth. **SMELL LIKE LUXURY** is in highlighted gold behind the bottle.
+
+| Time | Beat |
+|---|---|
+| 0 – 2 s | Gold light nodes drift in the dark. |
+| 2 – 3.5 s | The nodes come together as a glowing gold wireframe of the bottle, which turns into real glass. |
+| 3.5 – 5 s | "SMELL LIKE LUXURY" fades in behind the bottle. |
+| 5 – 7 s | The cap lifts off and the atomiser is pressed. |
+| 7 – 8.5 s | The spray mist bursts toward the camera. "LUXURY" lights up with a gold highlight. |
+| 8.5 – 11 s | The last sprinkles fly into the lens as golden bokeh, then the image clears to the bottle. |
+
+How it was built: `keyframe.png` (the approved hero frame) is the last frame of `clip1-1080p.mp4` and the first frame of `clip2-1080p.mp4`, so the two clips join without a visible cut. `assemble.sh` scales both clips to 1080×1080, joins them, and adds sound design synthesised with ffmpeg.
