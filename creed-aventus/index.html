@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Aventus — Smell Like Luxury</title>
+<style>
+  @font-face { font-family: 'Cinzel'; src: url(fonts/cinzel-latin-400-normal.woff2) format('woff2'); font-weight: 400; }
+  @font-face { font-family: 'Cinzel'; src: url(fonts/cinzel-latin-600-normal.woff2) format('woff2'); font-weight: 600; }
+  @font-face { font-family: 'Cormorant'; src: url(fonts/cormorant-garamond-latin-500-normal.woff2) format('woff2'); font-weight: 500; }
+  @font-face { font-family: 'Cormorant'; src: url(fonts/cormorant-garamond-latin-600-normal.woff2) format('woff2'); font-weight: 600; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { height: 100vh; max-width: 100vw; aspect-ratio: 9 / 16; display: block; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1080" height="1920"></canvas>
+<script>
+/* =====================================================================
+   AVENTUS — "Smell Like Luxury"
+   Nodes drift -> converge into a perfume bottle -> bottle materialises ->
+   cap lifts -> spray mist + final sprinkles fly toward the camera,
+   with "SMELL LIKE LUXURY" set in the background.
+   Every frame is a pure function of time, so it renders deterministically.
+   ===================================================================== */
+const W = 1080, H = 1920, FPS = 30, DUR = 12, FRAMES = FPS * DUR;
+window.FPS = FPS; window.FRAMES = FRAMES;
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const mk = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+
+/* ---------- maths ---------- */
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const rand = mulberry32(20261217);
+const R = (a, b) => a + (b - a) * rand();
+function gauss() { let u = 0, v = 0; while (!u) u = rand(); while (!v) v = rand(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+const ss = (e0, e1, x) => { const t = clamp((x - e0) / (e1 - e0)); return t * t * (3 - 2 * t); };
+const eio = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+const eoc = t => 1 - Math.pow(1 - t, 3);
+const bump = (a, b, t) => (t <= a || t >= b) ? 0 : Math.sin(Math.PI * (t - a) / (b - a));
+
+/* ---------- timeline (seconds) ---------- */
+const T = {
+  formStart: 1.1, formDur: 2.4,          // nodes converge
+  outlineIn: 3.5,                        // glowing wireframe
+  revealStart: 4.3, revealDur: 1.45,     // glass materialises bottom -> top
+  nodesOut: [4.9, 6.0],
+  sweep1: [5.4, 6.5],
+  capLift: [6.35, 7.15],
+  press1: [7.10, 7.28], spray1: 7.22,
+  press2: [8.86, 9.02], spray2: 8.98,    // last sprinkles toward camera
+  sweep2: [9.9, 11.0],
+  fadeOut: [11.45, 12.0],
+};
+
+/* ---------- bottle geometry ---------- */
+const B = {
+  cx: 540,
+  capTop: 610, capBot: 858, capW: 204,
+  actTop: 768, actW: 86,
+  collarTop: 846, collarW: 140,
+  bodyTop: 902, bodyBot: 1500, bodyW: 384, shR: 52, baseR: 22,
+  floor: 1500,
+};
+const NOZ = { x: B.cx, y: 797 };
+
+/* ---------- sprites ---------- */
+function radial(size, stops) {
+  const c = mk(size, size), g = c.getContext('2d');
+  const gr = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  stops.forEach(([o, col]) => gr.addColorStop(o, col));
+  g.fillStyle = gr; g.fillRect(0, 0, size, size); return c;
+}
+const SPR_NODE  = radial(64,  [[0, 'rgba(255,250,232,1)'], [0.1, 'rgba(255,238,196,0.95)'], [0.24, 'rgba(236,196,120,0.35)'], [1, 'rgba(230,190,110,0)']]);
+const SPR_MIST  = radial(128, [[0, 'rgba(255,250,240,0.55)'], [0.35, 'rgba(250,240,222,0.30)'], [0.7, 'rgba(240,226,200,0.08)'], [1, 'rgba(240,225,200,0)']]);
+const SPR_DROP  = radial(32,  [[0, 'rgba(255,255,255,1)'], [0.25, 'rgba(255,252,240,0.85)'], [0.6, 'rgba(255,240,210,0.15)'], [1, 'rgba(255,240,210,0)']]);
+const SPR_BOKEH = radial(128, [[0, 'rgba(255,246,228,0.16)'], [0.72, 'rgba(255,244,222,0.22)'], [0.86, 'rgba(255,238,205,0.42)'], [0.93, 'rgba(255,236,200,0.18)'], [1, 'rgba(255,236,200,0)']]);
+
+/* ---------- static layers ---------- */
+const BG = (() => {
+  const c = mk(W, H), g = c.getContext('2d');
+  g.fillStyle = '#030304'; g.fillRect(0, 0, W, H);
+  let gr = g.createRadialGradient(540, 900, 0, 540, 900, 1250);
+  gr.addColorStop(0, '#2a2218'); gr.addColorStop(0.32, '#15110c'); gr.addColorStop(0.68, '#08080a'); gr.addColorStop(1, '#020203');
+  g.fillStyle = gr; g.fillRect(0, 0, W, H);
+  gr = g.createRadialGradient(540, 120, 0, 540, 120, 900);
+  gr.addColorStop(0, 'rgba(255,225,170,0.07)'); gr.addColorStop(1, 'rgba(255,225,170,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, W, H);
+  return c;
+})();
+const VIGNETTE = (() => {
+  const c = mk(W, H), g = c.getContext('2d');
+  const gr = g.createRadialGradient(540, 960, 380, 540, 960, 1250);
+  gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(1, 'rgba(0,0,0,0.78)');
+  g.fillStyle = gr; g.fillRect(0, 0, W, H); return c;
+})();
+const GRAIN = (() => {
+  const c = mk(256, 256), g = c.getContext('2d'), id = g.createImageData(256, 256), r = mulberry32(7);
+  for (let i = 0; i < id.data.length; i += 4) { const v = r() * 255; id.data[i] = id.data[i + 1] = id.data[i + 2] = v; id.data[i + 3] = 16; }
+  g.putImageData(id, 0, 0); return c;
+})();
+const grainPat = ctx.createPattern(GRAIN, 'repeat');
+
+const bc = mk(W, H), bctx = bc.getContext('2d');   // bottle layer
+const rc = mk(W, H), rctx = rc.getContext('2d');   // reflection layer
+
+/* ---------- drawing helpers ---------- */
+function rr(g, x, y, w, h, rt, rb) {
+  g.beginPath(); g.moveTo(x + rt, y); g.lineTo(x + w - rt, y); g.arcTo(x + w, y, x + w, y + rt, rt);
+  g.lineTo(x + w, y + h - rb); g.arcTo(x + w, y + h, x + w - rb, y + h, rb); g.lineTo(x + rb, y + h);
+  g.arcTo(x, y + h, x, y + h - rb, rb); g.lineTo(x, y + rt); g.arcTo(x, y, x + rt, y, rt); g.closePath();
+}
+const hG = (g, x0, x1, st) => { const gr = g.createLinearGradient(x0, 0, x1, 0); st.forEach(([o, c]) => gr.addColorStop(o, c)); return gr; };
+const vG = (g, y0, y1, st) => { const gr = g.createLinearGradient(0, y0, 0, y1); st.forEach(([o, c]) => gr.addColorStop(o, c)); return gr; };
+const METAL = [[0, '#3a3d42'], [0.12, '#9a9fa6'], [0.3, '#f4f6f8'], [0.42, '#8d9298'], [0.6, '#d9dde1'], [0.78, '#6b7077'], [0.9, '#c4c8cd'], [1, '#2c2f33']];
+const GOLD = [[0, '#7a5a24'], [0.3, '#e9cf8c'], [0.5, '#fff0c2'], [0.62, '#c99b4a'], [1, '#6e5020']];
+
+function drawCap(g) {
+  const cw = B.capW, ch = B.capBot - B.capTop;
+  rr(g, -cw / 2, -ch / 2, cw, ch, 12, 4);
+  g.fillStyle = hG(g, -cw / 2, cw / 2, [[0, '#030304'], [0.1, '#141517'], [0.2, '#3e4146'], [0.26, '#1b1c1f'], [0.55, '#0c0d0f'], [0.84, '#1d1f22'], [0.93, '#383b40'], [1, '#040405']]);
+  g.fill();
+  g.fillStyle = vG(g, -ch / 2, -ch / 2 + 22, [[0, 'rgba(255,255,255,0.28)'], [1, 'rgba(255,255,255,0)']]);
+  g.fillRect(-cw / 2 + 6, -ch / 2, cw - 12, 22);
+  // silver rim
+  g.fillStyle = hG(g, -cw / 2, cw / 2, METAL); g.fillRect(-cw / 2, ch / 2 - 12, cw, 12);
+  g.fillStyle = 'rgba(0,0,0,0.35)'; g.fillRect(-cw / 2, ch / 2 - 12, cw, 1.5);
+  // medallion
+  g.save(); g.translate(0, -12);
+  g.lineWidth = 3; g.strokeStyle = hG(g, -36, 36, METAL);
+  g.beginPath(); g.arc(0, 0, 36, 0, Math.PI * 2); g.stroke();
+  g.lineWidth = 1; g.beginPath(); g.arc(0, 0, 29, 0, Math.PI * 2); g.stroke();
+  g.fillStyle = hG(g, -20, 20, METAL); g.font = '600 34px Cinzel'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText('A', 0, 2);
+  g.restore();
+  // edge line
+  rr(g, -cw / 2, -ch / 2, cw, ch, 12, 4); g.strokeStyle = 'rgba(255,255,255,0.10)'; g.lineWidth = 1.5; g.stroke();
+}
+
+function drawLabel(g) {
+  const lw = 240, lh = 152, lx = B.cx - lw / 2, ly = 1128;
+  g.fillStyle = vG(g, ly, ly + lh, [[0, '#171717'], [1, '#060606']]); g.fillRect(lx, ly, lw, lh);
+  g.strokeStyle = hG(g, lx, lx + lw, METAL); g.lineWidth = 2.2; g.strokeRect(lx + 1, ly + 1, lw - 2, lh - 2);
+  g.lineWidth = 0.8; g.globalAlpha = 0.7; g.strokeRect(lx + 8, ly + 8, lw - 16, lh - 16); g.globalAlpha = 1;
+  g.textAlign = 'center'; g.textBaseline = 'alphabetic';
+  g.font = '600 33px Cinzel'; g.letterSpacing = '5px';
+  g.fillStyle = hG(g, lx + 20, lx + lw - 20, METAL); g.fillText('AVENTUS', B.cx + 2.5, ly + 76);
+  g.fillRect(B.cx - 46, ly + 96, 92, 1.2);
+  g.font = '600 19px Cormorant'; g.letterSpacing = '5px'; g.fillStyle = '#c8c8c8';
+  g.fillText('EAU DE PARFUM', B.cx + 2.5, ly + 126);
+  g.letterSpacing = '0px';
+}
+
+function drawBottle(g, st) {
+  const cx = B.cx, bx = cx - B.bodyW / 2, by = B.bodyTop, bw = B.bodyW, bh = B.bodyBot - B.bodyTop;
+
+  // atomizer (hidden under the cap until it lifts)
+  const ay = B.actTop + st.press;
+  rr(g, cx - B.actW / 2, ay, B.actW, B.collarTop - ay + 6, 12, 2);
+  g.fillStyle = hG(g, cx - B.actW / 2, cx + B.actW / 2, METAL); g.fill();
+  g.fillStyle = vG(g, ay, ay + 10, [[0, 'rgba(255,255,255,0.6)'], [1, 'rgba(255,255,255,0)']]);
+  g.fillRect(cx - B.actW / 2 + 8, ay, B.actW - 16, 10);
+  g.fillStyle = 'rgba(0,0,0,0.3)'; g.fillRect(cx - B.actW / 2, ay + 54, B.actW, 2);
+  g.fillStyle = '#050505'; g.beginPath(); g.ellipse(cx, NOZ.y + st.press, 7.5, 6.5, 0, 0, Math.PI * 2); g.fill();
+  g.fillStyle = 'rgba(255,255,255,0.55)'; g.beginPath(); g.ellipse(cx - 2, NOZ.y - 2 + st.press, 2.2, 1.6, 0, 0, Math.PI * 2); g.fill();
+
+  // collar
+  g.fillStyle = hG(g, cx - B.collarW / 2, cx + B.collarW / 2, METAL);
+  g.fillRect(cx - B.collarW / 2, B.collarTop, B.collarW, B.bodyTop - B.collarTop + 6);
+  for (let y = B.collarTop + 8; y < B.bodyTop; y += 9) {
+    g.fillStyle = 'rgba(0,0,0,0.22)'; g.fillRect(cx - B.collarW / 2, y, B.collarW, 1.2);
+    g.fillStyle = 'rgba(255,255,255,0.18)'; g.fillRect(cx - B.collarW / 2, y + 1.2, B.collarW, 1);
+  }
+
+  // glass body
+  rr(g, bx, by, bw, bh, B.shR, B.baseR);
+  g.fillStyle = hG(g, bx, bx + bw, [[0, 'rgba(4,5,6,0.98)'], [0.06, 'rgba(34,37,40,0.92)'], [0.3, 'rgba(78,82,86,0.70)'], [0.52, 'rgba(98,102,106,0.62)'], [0.86, 'rgba(30,33,36,0.90)'], [1, 'rgba(3,4,5,0.98)']]);
+  g.fill();
+
+  // liquid
+  const lt = by + 58, lb = B.bodyBot - 60;
+  g.save(); rr(g, bx + 20, lt, bw - 40, lb - lt, B.shR - 22, 8); g.clip();
+  g.fillStyle = hG(g, bx + 20, bx + bw - 20, [[0, 'rgba(60,46,22,0.6)'], [0.22, 'rgba(196,160,96,0.34)'], [0.48, 'rgba(246,226,184,0.34)'], [0.6, 'rgba(236,212,164,0.30)'], [0.82, 'rgba(160,126,70,0.40)'], [1, 'rgba(50,38,18,0.65)']]);
+  g.fillRect(bx, lt, bw, lb - lt);
+  g.fillStyle = vG(g, lt, lb, [[0, 'rgba(255,236,190,0.14)'], [0.45, 'rgba(0,0,0,0)'], [1, 'rgba(0,0,0,0.3)']]);
+  g.fillRect(bx, lt, bw, lb - lt);
+  g.restore();
+  g.fillStyle = 'rgba(255,236,190,0.38)'; g.fillRect(bx + 30, lt, bw - 60, 2);
+
+  // glass highlights, thick base
+  g.save(); rr(g, bx, by, bw, bh, B.shR, B.baseR); g.clip();
+  g.fillStyle = vG(g, B.bodyBot - 62, B.bodyBot, [[0, 'rgba(255,255,255,0)'], [0.12, 'rgba(255,255,255,0.14)'], [0.5, 'rgba(190,200,210,0.07)'], [1, 'rgba(255,255,255,0.24)']]);
+  g.fillRect(bx, B.bodyBot - 62, bw, 62);
+  g.fillStyle = vG(g, by, B.bodyBot, [[0, 'rgba(255,255,255,0)'], [0.08, 'rgba(255,255,255,0.5)'], [0.7, 'rgba(255,255,255,0.22)'], [1, 'rgba(255,255,255,0.04)']]);
+  g.fillRect(bx + 15, by + 12, 9, bh - 24);
+  g.fillStyle = hG(g, bx + 40, bx + 150, [[0, 'rgba(255,255,255,0)'], [0.5, 'rgba(255,255,255,0.10)'], [1, 'rgba(255,255,255,0)']]);
+  g.fillRect(bx + 40, by, 110, bh);
+  g.fillStyle = hG(g, cx + 40, cx + 120, [[0, 'rgba(255,250,235,0)'], [0.5, 'rgba(255,250,235,0.09)'], [1, 'rgba(255,250,235,0)']]);
+  g.fillRect(cx + 40, by + 60, 80, bh - 120);
+  g.fillStyle = vG(g, by, B.bodyBot, [[0, 'rgba(255,255,255,0.05)'], [0.3, 'rgba(255,255,255,0.32)'], [1, 'rgba(255,255,255,0.03)']]);
+  g.fillRect(bx + bw - 26, by + 16, 5, bh - 32);
+  g.fillStyle = vG(g, by, by + 30, [[0, 'rgba(255,255,255,0.25)'], [1, 'rgba(255,255,255,0)']]);
+  g.fillRect(bx, by, bw, 30);
+  g.restore();
+  rr(g, bx, by, bw, bh, B.shR, B.baseR); g.strokeStyle = 'rgba(255,255,255,0.24)'; g.lineWidth = 2; g.stroke();
+  rr(g, bx + 12, by + 12, bw - 24, bh - 24, B.shR - 12, B.baseR - 8); g.strokeStyle = 'rgba(255,255,255,0.07)'; g.lineWidth = 1; g.stroke();
+
+  drawLabel(g);
+
+  // cap
+  if (st.capA > 0.001) {
+    g.save(); g.globalAlpha = st.capA;
+    g.translate(cx, (B.capTop + B.capBot) / 2 + st.capDY); g.rotate(st.capRot);
+    drawCap(g); g.restore();
+  }
+
+  // light sweeps across everything drawn so far
+  for (const s of st.sweeps) {
+    if (s <= 0 || s >= 1) continue;
+    g.save(); g.globalCompositeOperation = 'source-atop';
+    g.translate(cx, 1050); g.rotate(-0.42);
+    const x = lerp(-700, 700, eio(s));
+    g.fillStyle = hG(g, x - 140, x + 140, [[0, 'rgba(255,248,230,0)'], [0.45, 'rgba(255,248,230,0.32)'], [0.5, 'rgba(255,255,255,0.55)'], [0.55, 'rgba(255,248,230,0.32)'], [1, 'rgba(255,248,230,0)']]);
+    g.fillRect(x - 140, -1200, 280, 2400);
+    g.restore();
+  }
+}
+
+/* ---------- nodes: drift, then become the bottle ---------- */
+function roundRectPts(x, y, w, h, rt, rb) {
+  const p = [], arc = (cx, cy, r, a0, a1) => { const n = Math.max(3, Math.ceil(r * (a1 - a0) / 2)); for (let i = 0; i <= n; i++) { const a = a0 + (a1 - a0) * i / n; p.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]); } };
+  arc(x + rt, y + rt, rt, Math.PI, 1.5 * Math.PI); arc(x + w - rt, y + rt, rt, 1.5 * Math.PI, 2 * Math.PI);
+  arc(x + w - rb, y + h - rb, rb, 0, 0.5 * Math.PI); arc(x + rb, y + h - rb, rb, 0.5 * Math.PI, Math.PI);
+  p.push(p[0]); return p;
+}
+function resample(pts, step) {
+  const out = []; let carry = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const [x0, y0] = pts[i - 1], [x1, y1] = pts[i], d = Math.hypot(x1 - x0, y1 - y0);
+    let s = carry; while (s < d) { out.push([x0 + (x1 - x0) * s / d, y0 + (y1 - y0) * s / d]); s += step; }
+    carry = s - d;
+  }
+  return out;
+}
+const targets = [];
+{
+  const bx = B.cx - B.bodyW / 2;
+  resample(roundRectPts(bx, B.bodyTop, B.bodyW, B.bodyBot - B.bodyTop, B.shR, B.baseR), 17).forEach(p => targets.push([...p, 1]));
+  resample(roundRectPts(B.cx - B.collarW / 2, B.collarTop, B.collarW, B.bodyTop - B.collarTop, 2, 2), 17).forEach(p => targets.push([...p, 1]));
+  resample(roundRectPts(B.cx - B.capW / 2, B.capTop, B.capW, B.capBot - B.capTop, 12, 4), 17).forEach(p => targets.push([...p, 1]));
+  for (let y = B.bodyTop + 44; y < B.bodyBot - 20; y += 46)
+    for (let x = bx + 40; x < bx + B.bodyW - 20; x += 46) targets.push([x + R(-6, 6), y + R(-6, 6), 0]);
+  for (let y = B.capTop + 44; y < B.capBot - 20; y += 46)
+    for (let x = B.cx - B.capW / 2 + 36; x < B.cx + B.capW / 2 - 20; x += 44) targets.push([x + R(-5, 5), y + R(-5, 5), 0]);
+}
+const nodes = targets.map(([tx, ty, edge]) => ({
+  tx, ty, edge,
+  sx: R(-60, W + 60), sy: R(-60, H + 60), z: R(0.45, 1.35),
+  ph1: R(0, 6.283), ph2: R(0, 6.283), sp: R(0.5, 1.2), amp: R(18, 60),
+  delay: 0.6 * (1 - (ty - B.capTop) / (B.bodyBot - B.capTop)) + R(0, 0.35),
+  swirl: R(-0.28, 0.28),
+}));
+// a few loose nodes that never join — they drift and fade, keeping the field alive
+for (let i = 0; i < 70; i++) nodes.push({ loose: true, sx: R(-60, W + 60), sy: R(-60, H + 60), z: R(0.3, 1), ph1: R(0, 6.283), ph2: R(0, 6.283), sp: R(0.4, 1), amp: R(20, 70) });
+
+function nodePositions(t) {
+  const out = [];
+  const reveal = eio(clamp((t - T.revealStart) / T.revealDur));
+  const wipeY = lerp(1560, 560, reveal);
+  const global = ss(0, 0.9, t) * (1 - ss(T.nodesOut[0], T.nodesOut[1], t));
+  for (const n of nodes) {
+    let x = n.sx + Math.sin(t * 0.6 * n.sp + n.ph1) * n.amp;
+    let y = n.sy + Math.cos(t * 0.5 * n.sp + n.ph2) * n.amp - t * 10 * n.z;
+    let size = n.z, a = global;
+    if (n.loose) {
+      a *= 0.55 * (1 - ss(2.5, 4.5, t)) * n.z;
+    } else {
+      const p = eio(clamp((t - T.formStart - n.delay) / T.formDur));
+      const dx = n.tx - x, dy = n.ty - y, sw = Math.sin(Math.PI * p) * n.swirl;
+      x = lerp(x, n.tx, p) - dy * sw; y = lerp(y, n.ty, p) + dx * sw;
+      x += Math.sin(t * 3 + n.ph1) * 1.2 * p; y += Math.cos(t * 2.6 + n.ph2) * 1.2 * p;
+      size = lerp(n.z, n.edge ? 1.05 : 0.8, p);
+      a *= clamp((wipeY + 90 - y) / 90);          // swallowed by the materialising glass
+    }
+    if (a > 0.003) out.push({ x, y, size, a, edge: n.edge });
+  }
+  return out;
+}
+
+function drawNodes(t) {
+  const pts = nodePositions(t);
+  if (!pts.length) return;
+  const form = ss(T.formStart, T.formStart + T.formDur + 0.6, t);
+  const D = lerp(150, 64, form), D2 = D * D, NB = 6;
+  const buckets = Array.from({ length: NB }, () => []);
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    for (let j = i + 1; j < pts.length; j++) {
+      const q = pts[j], dx = p.x - q.x, dy = p.y - q.y, d2 = dx * dx + dy * dy;
+      if (d2 < D2) {
+        const k = (1 - Math.sqrt(d2) / D) * Math.min(p.a, q.a);
+        buckets[Math.min(NB - 1, Math.floor(k * NB))].push(p.x, p.y, q.x, q.y);
+      }
+    }
+  }
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.strokeStyle = '#e6c98e'; ctx.lineWidth = 1.1;
+  for (let b = 0; b < NB; b++) {
+    const L = buckets[b]; if (!L.length) continue;
+    ctx.globalAlpha = 0.5 * (b + 0.5) / NB;
+    ctx.beginPath();
+    for (let i = 0; i < L.length; i += 4) { ctx.moveTo(L[i], L[i + 1]); ctx.lineTo(L[i + 2], L[i + 3]); }
+    ctx.stroke();
+  }
+  for (const p of pts) {
+    const s = 15 * p.size;
+    ctx.globalAlpha = p.a;
+    ctx.drawImage(SPR_NODE, p.x - s, p.y - s, 2 * s, 2 * s);
+  }
+  ctx.restore();
+}
+
+function drawOutline(t) {
+  const a = ss(T.outlineIn, T.outlineIn + 0.8, t) * (1 - ss(T.nodesOut[0], T.nodesOut[1] - 0.3, t));
+  if (a <= 0) return;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = a * 0.8;
+  ctx.strokeStyle = '#f0d49a'; ctx.lineWidth = 1.6; ctx.shadowColor = 'rgba(240,200,120,0.9)'; ctx.shadowBlur = 14;
+  const bx = B.cx - B.bodyW / 2;
+  rr(ctx, bx, B.bodyTop, B.bodyW, B.bodyBot - B.bodyTop, B.shR, B.baseR); ctx.stroke();
+  rr(ctx, B.cx - B.collarW / 2, B.collarTop, B.collarW, B.bodyTop - B.collarTop, 2, 2); ctx.stroke();
+  rr(ctx, B.cx - B.capW / 2, B.capTop, B.capW, B.capBot - B.capTop, 12, 4); ctx.stroke();
+  ctx.restore();
+}
+
+/* ---------- spray ---------- */
+function makeSpray(t0, dur, o) {
+  const mist = [], drops = [];
+  for (let i = 0; i < o.nMist; i++) {
+    const vz = R(o.mz[0], o.mz[1]);
+    mist.push({ tb: t0 + Math.pow(rand(), 1.6) * dur, vx: gauss() * vz * o.mSpread, vy: gauss() * vz * o.mSpread * 0.7 - 30, vz: -vz,
+      k: R(1.3, 2.1), r0: R(8, 22), ph: R(0, 6.283), life: R(1.8, 3.2) });
+  }
+  for (let i = 0; i < o.nDrop; i++) {
+    const vz = R(o.dz[0], o.dz[1]);
+    drops.push({ tb: t0 + Math.pow(rand(), 1.3) * dur, vx: gauss() * vz * o.dSpread, vy: gauss() * vz * o.dSpread * 0.75 - 40, vz: -vz,
+      k: R(o.dk[0], o.dk[1]), r: R(o.dr[0], o.dr[1]), gr: R(120, 360), life: R(o.life[0], o.life[1]) });
+  }
+  return { t0, mist, drops, mistA: o.mistA };
+}
+const SPRAYS = [
+  makeSpray(T.spray1, 0.85, { nMist: 520, mz: [420, 1100], mSpread: 0.24, mistA: 0.36, nDrop: 170, dz: [700, 1700], dSpread: 0.2, dk: [0.5, 1.1], dr: [0.8, 2.0], life: [1.0, 1.8] }),
+  makeSpray(T.spray2, 0.38, { nMist: 200, mz: [520, 1250], mSpread: 0.22, mistA: 0.3, nDrop: 120, dz: [1300, 2400], dSpread: 0.17, dk: [0.12, 0.4], dr: [1.6, 3.8], life: [0.8, 1.25] }),
+];
+const F = 1000; // focal length; z<0 is toward the viewer
+function proj(x, y, z) { const s = F / (F + z); return [NOZ.x + (x - NOZ.x) * s, NOZ.y + (y - NOZ.y) * s, s]; }
+
+function drawSpray(t) {
+  ctx.save();
+  for (const S of SPRAYS) {
+    const since = t - S.t0;
+    if (since < -0.05) continue;
+    // muzzle bloom
+    const fl = since > 0 ? ss(0, 0.04, since) * Math.exp(-since * 3.2) : 0;
+    if (fl > 0.01) {
+      ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = fl * 0.45;
+      const s = 170; ctx.drawImage(SPR_MIST, NOZ.x - s, NOZ.y - s, 2 * s, 2 * s);
+    }
+    // mist
+    ctx.globalCompositeOperation = 'screen';
+    for (const m of S.mist) {
+      const a = t - m.tb; if (a <= 0 || a > m.life) continue;
+      const f = (1 - Math.exp(-m.k * a)) / m.k;
+      const x = NOZ.x + m.vx * f + Math.sin(a * 2.1 + m.ph) * 22 * a;
+      const y = NOZ.y + m.vy * f + Math.cos(a * 1.7 + m.ph) * 16 * a - 26 * a * a;
+      const z = m.vz * f;
+      if (F + z < 120) continue;
+      const [X, Y, s] = proj(x, y, z);
+      const r = m.r0 * (1 + 2.2 * a) * s;
+      const al = S.mistA * ss(0, 0.06, a) * Math.exp(-a * 1.15) * (1 - ss(m.life * 0.55, m.life, a)) * (1 - ss(3, 6.5, s));
+      if (al < 0.004 || X < -r || X > W + r || Y < -r || Y > H + r) continue;
+      ctx.globalAlpha = al; ctx.drawImage(SPR_MIST, X - r, Y - r, 2 * r, 2 * r);
+    }
+    // droplets / sprinkles
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.lineCap = 'round';
+    for (const d of S.drops) {
+      const a = t - d.tb; if (a <= 0 || a > d.life) continue;
+      const pos = aa => { const f = (1 - Math.exp(-d.k * aa)) / d.k; return proj(NOZ.x + d.vx * f, NOZ.y + d.vy * f + 0.5 * d.gr * aa * aa, d.vz * f); };
+      const f = (1 - Math.exp(-d.k * a)) / d.k; if (F + d.vz * f < 70) continue;
+      const [X, Y, s] = pos(a);
+      const al = ss(0, 0.03, a) * (1 - ss(d.life * 0.6, d.life, a));
+      if (al < 0.01 || X < -300 || X > W + 300 || Y < -300 || Y > H + 300) continue;
+      if (s < 2.4) {
+        const [X0, Y0] = pos(Math.max(0, a - 0.012));
+        ctx.globalAlpha = al * 0.28; ctx.strokeStyle = 'rgba(255,244,222,1)'; ctx.lineWidth = Math.max(0.6, d.r * s * 0.45);
+        ctx.beginPath(); ctx.moveTo(X0, Y0); ctx.lineTo(X, Y); ctx.stroke();
+        const r = d.r * s * 1.8; ctx.globalAlpha = al * 0.8; ctx.drawImage(SPR_DROP, X - r, Y - r, 2 * r, 2 * r);
+      } else {
+        // close to the lens: out-of-focus bokeh discs
+        const r = d.r * s * 3.4, k = 1 - ss(8, 14, s);
+        ctx.globalAlpha = al * k * lerp(0.9, 0.45, ss(2.4, 8, s));
+        ctx.drawImage(SPR_BOKEH, X - r, Y - r, 2 * r, 2 * r);
+      }
+    }
+  }
+  ctx.restore();
+}
+
+/* ---------- background text ---------- */
+let LUX_SIZE = 200;
+function fitText() {
+  ctx.font = '600 200px Cinzel'; ctx.letterSpacing = '8px';
+  const w = ctx.measureText('LUXURY').width; LUX_SIZE = 200 * 1000 / w; ctx.letterSpacing = '0px';
+}
+function drawText(t, camS) {
+  const ts = 1 + (camS - 1) * 0.4;
+  const intro = eoc(clamp(t / 3.2));
+  ctx.save();
+  ctx.translate(540, 900); ctx.scale(ts * lerp(1.05, 1, intro), ts * lerp(1.05, 1, intro)); ctx.translate(-540, -900);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+
+  // "SMELL LIKE"
+  const a1 = ss(0.4, 1.8, t), sp1 = lerp(48, 22, eoc(clamp((t - 0.3) / 2.5)));
+  const lit = 0.55 + 0.25 * ss(7.4, 8.4, t) + 0.2 * ss(9.2, 10.2, t);
+  ctx.globalAlpha = a1 * lit;
+  ctx.font = '400 54px Cinzel'; ctx.letterSpacing = sp1 + 'px';
+  ctx.fillStyle = vG(ctx, 300, 360, GOLD);
+  ctx.fillText('SMELL LIKE', 540 + sp1 / 2, 352);
+  const tw = ctx.measureText('SMELL LIKE').width - sp1, lw = lerp(0, 90, eoc(clamp((t - 0.8) / 2)));
+  ctx.fillRect(540 - tw / 2 - 28 - lw, 331, lw, 1.5); ctx.fillRect(540 + tw / 2 + 28, 331, lw, 1.5);
+
+  // "LUXURY" — outlined at first, fills with gold as the scent hits
+  const sp2 = lerp(40, 8, eoc(clamp((t - 0.6) / 3)));
+  ctx.font = `600 ${LUX_SIZE}px Cinzel`; ctx.letterSpacing = sp2 + 'px';
+  const y2 = 600, gx = 540 + sp2 / 2;
+  const strokeA = ss(0.8, 2.4, t) * 0.55;
+  const fillA = 0.07 * ss(0.8, 2.4, t) + 0.33 * ss(7.4, 8.4, t) + 0.6 * ss(9.15, 10.2, t);
+  const goldV = vG(ctx, y2 - LUX_SIZE * 0.72, y2, GOLD);
+  if (fillA > 0.4) { ctx.shadowColor = 'rgba(230,180,90,0.55)'; ctx.shadowBlur = 40 * (fillA - 0.4) / 0.6; }
+  ctx.globalAlpha = fillA; ctx.fillStyle = goldV; ctx.fillText('LUXURY', gx, y2);
+  ctx.shadowBlur = 0;
+  ctx.globalAlpha = strokeA; ctx.strokeStyle = goldV; ctx.lineWidth = 1.6; ctx.strokeText('LUXURY', gx, y2);
+  // shimmer pass
+  for (const [a, b] of [[9.4, 10.6], [T.sweep2[0] + 0.4, T.sweep2[1] + 0.6]]) {
+    const s = clamp((t - a) / (b - a)); if (s <= 0 || s >= 1) continue;
+    const x = lerp(-200, W + 200, eio(s));
+    ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = 0.85 * fillA;
+    ctx.fillStyle = hG(ctx, x - 160, x + 160, [[0, 'rgba(255,240,200,0)'], [0.5, 'rgba(255,248,225,0.9)'], [1, 'rgba(255,240,200,0)']]);
+    ctx.fillText('LUXURY', gx, y2);
+    ctx.globalCompositeOperation = 'source-over';
+  }
+  ctx.letterSpacing = '0px';
+  ctx.restore();
+}
+
+/* ---------- ambient gold dust ---------- */
+const dust = Array.from({ length: 110 }, () => ({ x: R(0, W), y: R(0, H), vy: R(6, 26), vx: R(-6, 6), s: R(2, 7), ph: R(0, 6.283), f: R(0.6, 2.2) }));
+function drawDust(t, boost) {
+  ctx.save(); ctx.globalCompositeOperation = 'lighter';
+  for (const d of dust) {
+    const x = ((d.x + d.vx * t + Math.sin(t * 0.7 + d.ph) * 14) % W + W) % W;
+    const y = ((d.y - d.vy * t) % H + H) % H;
+    ctx.globalAlpha = (0.12 + 0.12 * Math.sin(t * d.f + d.ph)) * (0.6 + boost);
+    ctx.drawImage(SPR_NODE, x - d.s, y - d.s, 2 * d.s, 2 * d.s);
+  }
+  ctx.restore();
+}
+
+/* ---------- frame ---------- */
+function render(t) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  ctx.drawImage(BG, 0, 0);
+
+  const reveal = eio(clamp((t - T.revealStart) / T.revealDur));
+  const sprayGlow = Math.max(...SPRAYS.map(S => t > S.t0 ? ss(0, 0.05, t - S.t0) * Math.exp(-(t - S.t0) * 1.4) : 0));
+
+  // camera
+  const camS = 1 + 0.07 * eio(clamp((t - 5.4) / 1.8)) - 0.055 * eio(clamp((t - 9.3) / 2.6));
+  let shx = 0, shy = 0;
+  for (const S of SPRAYS) if (t > S.t0) { const k = 5 * Math.exp(-(t - S.t0) * 7); shx += Math.sin(t * 83) * k; shy += Math.cos(t * 71) * k; }
+
+  // backlight behind the bottle
+  const bl = 0.10 + 0.12 * reveal + 0.25 * sprayGlow + 0.08 * ss(9.3, 10.3, t);
+  let gr = ctx.createRadialGradient(540, 1020, 0, 540, 1020, 620);
+  gr.addColorStop(0, `rgba(214,170,100,${bl})`); gr.addColorStop(1, 'rgba(214,170,100,0)');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H);
+
+  drawDust(t, 0.4 * reveal + sprayGlow);
+  drawText(t, camS);
+
+  ctx.save();
+  ctx.translate(540 + shx, 880 + shy); ctx.scale(camS, camS); ctx.translate(-540, -880);
+
+  // floor glow + line
+  const fg = 0.05 + 0.2 * reveal;
+  gr = ctx.createRadialGradient(540, B.floor, 0, 540, B.floor, 420);
+  gr.addColorStop(0, `rgba(220,180,110,${fg})`); gr.addColorStop(1, 'rgba(220,180,110,0)');
+  ctx.save(); ctx.translate(540, B.floor); ctx.scale(1, 0.22); ctx.translate(-540, -B.floor); ctx.fillStyle = gr; ctx.fillRect(0, B.floor - 420, W, 840); ctx.restore();
+  ctx.fillStyle = hG(ctx, 0, W, [[0, 'rgba(255,230,180,0)'], [0.5, `rgba(255,230,180,${0.16 * reveal})`], [1, 'rgba(255,230,180,0)']]);
+  ctx.fillRect(0, B.floor, W, 1.5);
+
+  // bottle layer
+  if (reveal > 0) {
+    bctx.setTransform(1, 0, 0, 1, 0, 0); bctx.globalCompositeOperation = 'source-over'; bctx.globalAlpha = 1;
+    bctx.clearRect(0, 0, W, H);
+    const L = eio(clamp((t - T.capLift[0]) / (T.capLift[1] - T.capLift[0])));
+    drawBottle(bctx, {
+      press: 9 * (bump(...T.press1, t) + bump(...T.press2, t)),
+      capDY: -330 * L, capRot: 0.07 * L, capA: 1 - ss(T.capLift[0] + 0.4, T.capLift[1], t),
+      sweeps: [clamp((t - T.sweep1[0]) / (T.sweep1[1] - T.sweep1[0])), clamp((t - T.sweep2[0]) / (T.sweep2[1] - T.sweep2[0]))],
+    });
+    const wipeY = lerp(1560, 560, reveal);
+    if (reveal < 1) {
+      bctx.globalCompositeOperation = 'destination-in';
+      bctx.fillStyle = vG(bctx, wipeY - 70, wipeY + 10, [[0, 'rgba(0,0,0,0)'], [1, 'rgba(0,0,0,1)']]);
+      bctx.fillRect(0, 0, W, H);
+      bctx.globalCompositeOperation = 'source-over';
+    }
+    // reflection
+    rctx.setTransform(1, 0, 0, 1, 0, 0); rctx.globalCompositeOperation = 'source-over'; rctx.clearRect(0, 0, W, H);
+    rctx.save(); rctx.translate(0, 2 * B.floor + 2); rctx.scale(1, -1); rctx.drawImage(bc, 0, 0); rctx.restore();
+    rctx.globalCompositeOperation = 'destination-in';
+    rctx.fillStyle = vG(rctx, B.floor, B.floor + 330, [[0, 'rgba(0,0,0,0.32)'], [1, 'rgba(0,0,0,0)']]);
+    rctx.fillRect(0, 0, W, H);
+    rctx.globalCompositeOperation = 'source-over';
+    rctx.clearRect(0, 0, W, B.floor);
+    ctx.drawImage(rc, 0, 0);
+    ctx.drawImage(bc, 0, 0);
+    // glowing scan edge
+    if (reveal > 0 && reveal < 1) {
+      const ea = Math.sin(Math.PI * reveal);
+      ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = ea;
+      ctx.fillStyle = hG(ctx, B.cx - 260, B.cx + 260, [[0, 'rgba(255,220,150,0)'], [0.5, 'rgba(255,236,190,0.95)'], [1, 'rgba(255,220,150,0)']]);
+      ctx.fillRect(B.cx - 260, wipeY - 1.5, 520, 3);
+      ctx.globalAlpha = ea * 0.5; ctx.drawImage(SPR_MIST, B.cx - 260, wipeY - 40, 520, 80);
+      ctx.restore();
+    }
+  }
+
+  drawOutline(t);
+  drawNodes(t);
+  drawSpray(t);
+  ctx.restore();
+
+  // finishing
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+  ctx.drawImage(VIGNETTE, 0, 0);
+  ctx.save(); const ox = (t * 977) % 256, oy = (t * 613) % 256;
+  ctx.translate(-ox, -oy); ctx.fillStyle = grainPat; ctx.fillRect(0, 0, W + 256, H + 256); ctx.restore();
+  const fo = ss(T.fadeOut[0], T.fadeOut[1], t) + (1 - ss(0, 0.35, t));
+  if (fo > 0) { ctx.globalAlpha = Math.min(1, fo); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1; }
+}
+
+/* ---------- boot ---------- */
+window.__ready = Promise.all([
+  document.fonts.load('400 54px Cinzel'), document.fonts.load('600 200px Cinzel'),
+  document.fonts.load('600 19px Cormorant'),
+]).then(() => { fitText(); render(0); });
+window.__frame = (i, type = 'image/png') => { render(i / FPS); return cv.toDataURL(type); };
+window.__render = render;
+
+if (!new URLSearchParams(location.search).has('render')) {
+  window.__ready.then(() => {
+    const t0 = performance.now();
+    const loop = () => { render(((performance.now() - t0) / 1000) % DUR); requestAnimationFrame(loop); };
+    loop();
+  });
+}
+</script>
+</body>
+</html>
